@@ -274,7 +274,7 @@ function draw() {
   const mapY = dial.y + dial.r + 48;
   ctx.fillStyle = "#ffd94d"; ctx.font = "bold 18px Verdana"; ctx.textAlign = "left";
   ctx.fillText("MAP (fills as you go)", panelX + 8, mapY);
-  const mc = Math.min((panelW - 36) / W, 9);
+  const mc = Math.min((panelW - 36) / W, 11);
   const mapX = panelX + 8, mapTop = mapY + 12;
   for (let y = 0; y < H; y++) for (let x = 0; x < W; x++) {
     if (!visited.has(x + "," + y) && !(x === exitX && y === exitY)) continue;
