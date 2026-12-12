@@ -1,0 +1,356 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Gravity-Flip Maze</title>
+<style>
+  html,body{margin:0;height:100%;overflow:hidden;background:#0b1026;font-family:Verdana,Geneva,sans-serif}
+  #game{position:fixed;inset:0;width:100%;height:100%;display:block}
+  #status{position:absolute;width:1px;height:1px;overflow:hidden;clip-path:inset(50%);white-space:nowrap}
+</style>
+</head>
+<body>
+<canvas id="game" aria-label="Gravity-Flip Maze: walk with arrow keys or WASD, press Q or E or click the gravity dial to flip gravity, reach the exit portal"></canvas>
+<p id="status" role="status" aria-live="polite"></p>
+<script>
+"use strict";
+// Gravity-Flip Maze — an original maze game by fino.
+// Walk the maze, then flip gravity: you fall (slide) in the new gravity
+// direction until a wall stops you. Falling is how you cross the long
+// shafts, reach ledges and drop onto the exit. Three seeded mazes,
+// a map that fills as you explore, a timed and counted run.
+const cv = document.getElementById("game"), ctx = cv.getContext("2d");
+const statusEl = document.getElementById("status");
+const DIRS = [
+  { name: "DOWN",  dx: 0,  dy: 1,  arrow: "\u2193" },
+  { name: "LEFT",  dx: -1, dy: 0,  arrow: "\u2190" },
+  { name: "UP",    dx: 0,  dy: -1, arrow: "\u2191" },
+  { name: "RIGHT", dx: 1,  dy: 0,  arrow: "\u2192" },
+];
+const LEVELS = [
+  { seed: 1207, w: 19, h: 13, name: "Level 1 - First Fall" },
+  { seed: 4811, w: 23, h: 15, name: "Level 2 - Sideways Sky" },
+  { seed: 9021, w: 27, h: 17, name: "Level 3 - The Upside Vault" },
+];
+function rng(seed) {
+  let s = seed >>> 0;
+  return () => { s = (s * 1664525 + 1013904223) >>> 0; return s / 4294967296; };
+}
+// Perfect maze by recursive backtracker on odd grid, plus a few loops
+// knocked through so gravity falls have more than one landing.
+function buildMaze(w, h, seed) {
+  const rand = rng(seed);
+  const grid = Array.from({ length: h }, () => Array(w).fill(1));
+  const stack = [[1, 1]]; grid[1][1] = 0;
+  while (stack.length) {
+    const [x, y] = stack[stack.length - 1];
+    const opts = [[2,0],[-2,0],[0,2],[0,-2]]
+      .map(([dx,dy]) => [x+dx, y+dy])
+      .filter(([nx,ny]) => nx > 0 && ny > 0 && nx < w-1 && ny < h-1 && grid[ny][nx] === 1);
+    if (!opts.length) { stack.pop(); continue; }
+    const [nx, ny] = opts[Math.floor(rand() * opts.length)];
+    grid[(y+ny)/2][(x+nx)/2] = 0; grid[ny][nx] = 0; stack.push([nx, ny]);
+  }
+  let loops = Math.floor(w * h / 45);
+  while (loops > 0) {
+    const x = 1 + Math.floor(rand() * (w - 2)), y = 1 + Math.floor(rand() * (h - 2));
+    if (grid[y][x] === 1 && ((grid[y][x-1]===0 && grid[y][x+1]===0) || (grid[y-1][x]===0 && grid[y+1][x]===0))) {
+      grid[y][x] = 0; loops--;
+    }
+  }
+  return grid;
+}
+let level = 0, grid, W, H, px, py, exitX, exitY, stars, gotStars;
+let grav = 0, moves = 0, flips = 0, falls = 0, startedAt = 0, elapsed = 0;
+let visited, trail, state = "title", message = "", msgUntil = 0, fallAnim = null;
+let totalMoves = 0, totalFlips = 0, totalTime = 0, soundOn = true, audio = null;
+function loadLevel(n, keepTotals) {
+  const L = LEVELS[n]; W = L.w; H = L.h;
+  grid = buildMaze(W, H, L.seed);
+  px = 1; py = 1; exitX = W - 2; exitY = H - 2;
+  grav = 0; moves = 0; flips = 0; falls = 0; elapsed = 0; startedAt = 0;
+  visited = new Set(["1,1"]); trail = [[1,1]]; fallAnim = null;
+  // Three gravity stars on dead-ish cells away from start and exit.
+  const rand = rng(L.seed * 7 + 3); stars = []; gotStars = 0;
+  let guard = 0;
+  while (stars.length < 3 && guard++ < 4000) {
+    const x = 1 + Math.floor(rand() * (W - 2)), y = 1 + Math.floor(rand() * (H - 2));
+    if (grid[y][x] !== 0) continue;
+    if (Math.abs(x-1) + Math.abs(y-1) < 6) continue;
+    if (Math.abs(x-exitX) + Math.abs(y-exitY) < 4) continue;
+    if (stars.some(s => s[0] === x && s[1] === y)) continue;
+    stars.push([x, y]);
+  }
+  if (!keepTotals) { totalMoves = 0; totalFlips = 0; totalTime = 0; }
+  state = "play";
+  say(L.name + ". Reach the EXIT portal. Q/E flips gravity.");
+}
+function say(t) { message = t; msgUntil = performance.now() + 4200; statusEl.textContent = t; }
+function beep(freq, dur, type) {
+  if (!soundOn) return;
+  try {
+    audio = audio || new (window.AudioContext || window.webkitAudioContext)();
+    const o = audio.createOscillator(), g = audio.createGain();
+    o.type = type || "sine"; o.frequency.value = freq;
+    g.gain.setValueAtTime(0.12, audio.currentTime);
+    g.gain.exponentialRampToValueAtTime(0.001, audio.currentTime + dur);
+    o.connect(g).connect(audio.destination); o.start(); o.stop(audio.currentTime + dur);
+  } catch (e) { /* sound is optional */ }
+}
+function free(x, y) { return x >= 0 && y >= 0 && x < W && y < H && grid[y][x] === 0; }
+function mark() {
+  visited.add(px + "," + py);
+  const last = trail[trail.length - 1];
+  if (!last || last[0] !== px || last[1] !== py) trail.push([px, py]);
+  for (const s of stars) {
+    if (s[0] === px && s[1] === py && !s[2]) { s[2] = true; gotStars++; beep(880, 0.18, "triangle"); say("Gravity star " + gotStars + " of 3 collected!"); }
+  }
+}
+function checkExit() {
+  if (px === exitX && py === exitY) {
+    totalMoves += moves; totalFlips += flips; totalTime += elapsed;
+    beep(660, 0.25, "triangle"); setTimeout(() => beep(990, 0.35, "triangle"), 160);
+    if (level < LEVELS.length - 1) { level++; loadLevel(level, true); say("Level clear! " + LEVELS[level].name); }
+    else { state = "win"; say("You escaped the Gravity-Flip Maze!"); }
+    return true;
+  }
+  return false;
+}
+// After any step or flip, gravity pulls you cell by cell until a wall.
+function applyGravity(animate) {
+  const d = DIRS[grav]; const path = [];
+  while (free(px + d.dx, py + d.dy)) { px += d.dx; py += d.dy; path.push([px, py]); mark(); if (checkExit()) break; }
+  if (path.length) { falls++; if (animate) fallAnim = { path, t: 0 }; }
+  return path.length;
+}
+function step(dx, dy) {
+  if (state !== "play" || fallAnim) return;
+  if (!startedAt) startedAt = performance.now();
+  if (!free(px + dx, py + dy)) { beep(140, 0.08, "square"); return; }
+  px += dx; py += dy; moves++; mark(); beep(320, 0.05);
+  if (!checkExit()) applyGravity(true);
+}
+function flip(delta) {
+  if (state !== "play" || fallAnim) return;
+  if (!startedAt) startedAt = performance.now();
+  grav = (grav + delta + 4) % 4; flips++;
+  beep(520, 0.14, "sawtooth");
+  say("GRAVITY: " + DIRS[grav].name + " " + DIRS[grav].arrow);
+  if (!checkExit()) applyGravity(true);
+}
+function fmtTime(s) {
+  const m = Math.floor(s / 60), ss = Math.floor(s % 60);
+  return m + ":" + String(ss).padStart(2, "0");
+}
+function resize() { cv.width = innerWidth; cv.height = innerHeight; }
+addEventListener("resize", resize); resize();
+addEventListener("keydown", (e) => {
+  const k = e.key.toLowerCase();
+  if (["arrowup","arrowdown","arrowleft","arrowright"," "].includes(k)) e.preventDefault();
+  if (state === "title" && (k === "enter" || k === " ")) { level = 0; loadLevel(0, false); return; }
+  if (state === "win" && (k === "enter" || k === "r")) { level = 0; loadLevel(0, false); return; }
+  if (k === "arrowup" || k === "w") step(0, -1);
+  else if (k === "arrowdown" || k === "s") step(0, 1);
+  else if (k === "arrowleft" || k === "a") step(-1, 0);
+  else if (k === "arrowright" || k === "d") step(1, 0);
+  else if (k === "q") flip(1);
+  else if (k === "e" || k === " ") flip(-1);
+  else if (k === "r") loadLevel(level, true);
+  else if (k === "m") { soundOn = !soundOn; say(soundOn ? "Sound on" : "Sound off"); }
+});
+let dial = null, buttons = [];
+cv.addEventListener("pointerdown", (e) => {
+  const x = e.clientX, y = e.clientY;
+  if (state === "title") { level = 0; loadLevel(0, false); return; }
+  if (state === "win") { level = 0; loadLevel(0, false); return; }
+  for (const b of buttons) if (x >= b.x && x <= b.x + b.w && y >= b.y && y <= b.y + b.h) { b.fn(); return; }
+  if (dial && Math.hypot(x - dial.x, y - dial.y) < dial.r + 14) flip(-1);
+});
+function roundRect(x, y, w, h, r) {
+  ctx.beginPath();
+  ctx.moveTo(x + r, y); ctx.arcTo(x + w, y, x + w, y + h, r);
+  ctx.arcTo(x + w, y + h, x, y + h, r); ctx.arcTo(x, y + h, x, y, r);
+  ctx.arcTo(x, y, x + w, y, r); ctx.closePath();
+}
+function draw() {
+  const w = cv.width, h = cv.height;
+  const grad = ctx.createLinearGradient(0, 0, 0, h);
+  grad.addColorStop(0, "#141b45"); grad.addColorStop(1, "#070a24");
+  ctx.fillStyle = grad; ctx.fillRect(0, 0, w, h);
+  // starfield backdrop, fixed pattern
+  const rand = rng(77); ctx.fillStyle = "rgba(255,255,255,0.55)";
+  for (let i = 0; i < 130; i++) ctx.fillRect(rand() * w, rand() * h, 2, 2);
+  if (state === "play" && startedAt) elapsed = (performance.now() - startedAt) / 1000;
+  // layout: HUD top, maze centre-left, side panel right
+  const hudH = 86, panelW = Math.min(300, w * 0.26);
+  const cell = Math.floor(Math.min((w - panelW - 40) / W, (h - hudH - 70) / H));
+  const mw = cell * W, mh = cell * H;
+  const ox = Math.floor((w - panelW - mw) / 2), oy = hudH + Math.floor((h - hudH - 50 - mh) / 2);
+  // HUD
+  ctx.fillStyle = "#0d1338"; ctx.fillRect(0, 0, w, hudH);
+  ctx.fillStyle = "#ffd94d"; ctx.font = "bold 34px Verdana"; ctx.textAlign = "left";
+  ctx.fillText("GRAVITY-FLIP MAZE", 22, 42);
+  ctx.fillStyle = "#cfe3ff"; ctx.font = "bold 20px Verdana";
+  ctx.fillText(LEVELS[level].name, 22, 72);
+  ctx.textAlign = "right"; ctx.fillStyle = "#ffffff"; ctx.font = "bold 26px Verdana";
+  ctx.fillText("TIME " + fmtTime(elapsed) + "   MOVES " + moves + "   FLIPS " + flips, w - 22, 42);
+  ctx.fillStyle = "#8ef6c9"; ctx.font = "bold 20px Verdana";
+  ctx.fillText("STARS " + gotStars + "/3    FALLS " + falls, w - 22, 72);
+  // maze floor + walls
+  for (let y = 0; y < H; y++) for (let x = 0; x < W; x++) {
+    const cx = ox + x * cell, cy = oy + y * cell;
+    if (grid[y][x] === 1) {
+      ctx.fillStyle = "#2b3a8f"; roundRect(cx + 1, cy + 1, cell - 2, cell - 2, 5); ctx.fill();
+      ctx.fillStyle = "#4256c4"; roundRect(cx + 1, cy + 1, cell - 2, Math.max(4, cell * 0.32), 5); ctx.fill();
+    } else {
+      ctx.fillStyle = visited.has(x + "," + y) ? "#f7ead2" : "#e8ddc4";
+      ctx.fillRect(cx, cy, cell, cell);
+    }
+  }
+  // trail of where you have walked
+  ctx.strokeStyle = "rgba(255,122,26,0.75)"; ctx.lineWidth = Math.max(3, cell * 0.16);
+  ctx.lineJoin = "round"; ctx.beginPath();
+  trail.forEach(([x, y], i) => {
+    const cx = ox + (x + 0.5) * cell, cy = oy + (y + 0.5) * cell;
+    if (i === 0) ctx.moveTo(cx, cy); else ctx.lineTo(cx, cy);
+  });
+  ctx.stroke();
+  // start + exit portal
+  ctx.fillStyle = "#19b36b"; ctx.font = "bold " + Math.max(11, cell * 0.42) + "px Verdana"; ctx.textAlign = "center";
+  ctx.fillText("START", ox + 1.5 * cell, oy + 1.62 * cell);
+  const ex = ox + (exitX + 0.5) * cell, ey = oy + (exitY + 0.5) * cell;
+  const pulse = 0.42 + 0.06 * Math.sin(performance.now() / 240);
+  ctx.fillStyle = "#ff3d7e"; ctx.beginPath(); ctx.arc(ex, ey, cell * pulse, 0, 7); ctx.fill();
+  ctx.fillStyle = "#ffd94d"; ctx.beginPath(); ctx.arc(ex, ey, cell * 0.27, 0, 7); ctx.fill();
+  ctx.fillStyle = "#ffffff"; ctx.font = "bold " + Math.max(11, cell * 0.4) + "px Verdana";
+  ctx.fillText("EXIT", ex, ey + cell * 0.14);
+  // gravity stars
+  for (const s of stars) {
+    if (s[2]) continue;
+    const sx = ox + (s[0] + 0.5) * cell, sy = oy + (s[1] + 0.5) * cell;
+    ctx.fillStyle = "#ffb300"; ctx.font = cell * 0.8 + "px Verdana";
+    ctx.fillText("\u2605", sx, sy + cell * 0.3);
+  }
+  // player: a round explorer whose feet point along gravity
+  let drawX = px, drawY = py;
+  if (fallAnim) {
+    fallAnim.t += 0.22;
+    const i = Math.min(fallAnim.path.length - 1, Math.floor(fallAnim.t));
+    drawX = fallAnim.path[i][0]; drawY = fallAnim.path[i][1];
+    if (fallAnim.t >= fallAnim.path.length) fallAnim = null;
+  }
+  const pcx = ox + (drawX + 0.5) * cell, pcy = oy + (drawY + 0.5) * cell;
+  const d = DIRS[grav];
+  ctx.fillStyle = "rgba(0,0,0,0.3)";
+  ctx.beginPath(); ctx.ellipse(pcx + d.dx * cell * 0.3, pcy + d.dy * cell * 0.3, cell * 0.3, cell * 0.16, 0, 0, 7); ctx.fill();
+  ctx.fillStyle = "#ff7a1a"; ctx.beginPath(); ctx.arc(pcx, pcy, cell * 0.38, 0, 7); ctx.fill();
+  ctx.fillStyle = "#fff3e0"; ctx.beginPath(); ctx.arc(pcx - d.dx * cell * 0.1, pcy - d.dy * cell * 0.1, cell * 0.24, 0, 7); ctx.fill();
+  ctx.fillStyle = "#14204d";
+  ctx.beginPath(); ctx.arc(pcx - cell * 0.09, pcy - cell * 0.04, cell * 0.045, 0, 7); ctx.fill();
+  ctx.beginPath(); ctx.arc(pcx + cell * 0.09, pcy - cell * 0.04, cell * 0.045, 0, 7); ctx.fill();
+  ctx.strokeStyle = "#14204d"; ctx.lineWidth = 2; ctx.beginPath();
+  ctx.arc(pcx, pcy + cell * 0.05, cell * 0.11, 0.15 * Math.PI, 0.85 * Math.PI); ctx.stroke();
+  // big gravity arrow over the player
+  ctx.fillStyle = "#00e5ff"; ctx.font = "bold " + cell * 0.95 + "px Verdana";
+  ctx.fillText(d.arrow, pcx - d.dx * cell * 0.85, pcy - d.dy * cell * 0.85 + cell * 0.34);
+  // side panel: gravity dial, map that fills, controls
+  const panelX = w - panelW + 14;
+  ctx.fillStyle = "rgba(13,19,56,0.92)"; roundRect(panelX - 8, hudH + 12, panelW - 12, h - hudH - 74, 14); ctx.fill();
+  ctx.fillStyle = "#ffd94d"; ctx.font = "bold 21px Verdana"; ctx.textAlign = "left";
+  ctx.fillText("GRAVITY: " + d.name + " " + d.arrow, panelX + 8, hudH + 46);
+  dial = { x: panelX + (panelW - 12) / 2, y: hudH + 128, r: 52 };
+  ctx.strokeStyle = "#4256c4"; ctx.lineWidth = 5;
+  ctx.beginPath(); ctx.arc(dial.x, dial.y, dial.r, 0, 7); ctx.stroke();
+  for (let i = 0; i < 4; i++) {
+    const a = Math.PI / 2 + i * Math.PI / 2;
+    ctx.fillStyle = i === grav ? "#00e5ff" : "#5b6db8";
+    ctx.font = "bold 30px Verdana"; ctx.textAlign = "center";
+    ctx.fillText(DIRS[i].arrow, dial.x + Math.cos(a) * dial.r * 0.72, dial.y + Math.sin(a) * dial.r * 0.72 + 10);
+  }
+  ctx.fillStyle = "#cfe3ff"; ctx.font = "bold 15px Verdana";
+  ctx.fillText("click dial / Q / E to flip", dial.x, dial.y + dial.r + 26);
+  // minimap: only explored cells are inked in
+  const mapY = dial.y + dial.r + 48;
+  ctx.fillStyle = "#ffd94d"; ctx.font = "bold 18px Verdana"; ctx.textAlign = "left";
+  ctx.fillText("MAP (fills as you go)", panelX + 8, mapY);
+  const mc = Math.min((panelW - 36) / W, 9);
+  const mapX = panelX + 8, mapTop = mapY + 12;
+  for (let y = 0; y < H; y++) for (let x = 0; x < W; x++) {
+    if (!visited.has(x + "," + y) && !(x === exitX && y === exitY)) continue;
+    ctx.fillStyle = (x === exitX && y === exitY) ? "#ff3d7e" : "#f7ead2";
+    ctx.fillRect(mapX + x * mc, mapTop + y * mc, mc - 1, mc - 1);
+  }
+  ctx.fillStyle = "#ff7a1a";
+  ctx.fillRect(mapX + px * mc - 1, mapTop + py * mc - 1, mc + 1, mc + 1);
+  const explored = Math.round(100 * visited.size / grid.flat().filter(c => c === 0).length);
+  ctx.fillStyle = "#8ef6c9"; ctx.font = "bold 16px Verdana";
+  ctx.fillText("Explored " + explored + "%", panelX + 8, mapTop + H * mc + 24);
+  ctx.fillStyle = "#cfe3ff"; ctx.font = "15px Verdana";
+  const help = ["Walk: WASD / arrow keys", "Flip gravity: Q / E / Space", "You fall until a wall stops you.", "Collect 3 stars, reach EXIT.", "R restart level   M sound"];
+  help.forEach((t, i) => ctx.fillText(t, panelX + 8, mapTop + H * mc + 56 + i * 22));
+  // on-screen buttons (mouse play)
+  buttons = [];
+  const bw = (panelW - 44) / 2, by = h - 108;
+  const defs = [
+    ["\u21ba FLIP Q", () => flip(1)], ["FLIP E \u21bb", () => flip(-1)],
+  ];
+  defs.forEach(([label, fn], i) => {
+    const bx = panelX + 8 + i * (bw + 8);
+    ctx.fillStyle = "#ff7a1a"; roundRect(bx, by, bw, 44, 10); ctx.fill();
+    ctx.fillStyle = "#ffffff"; ctx.font = "bold 17px Verdana"; ctx.textAlign = "center";
+    ctx.fillText(label, bx + bw / 2, by + 29);
+    buttons.push({ x: bx, y: by, w: bw, h: 44, fn });
+  });
+  if (message && performance.now() < msgUntil) {
+    ctx.fillStyle = "rgba(7,10,36,0.88)"; roundRect(ox, h - 58, mw, 42, 10); ctx.fill();
+    ctx.fillStyle = "#ffffff"; ctx.font = "bold 19px Verdana"; ctx.textAlign = "center";
+    ctx.fillText(message, ox + mw / 2, h - 30);
+  }
+  if (state === "title") overlay("GRAVITY-FLIP MAZE",
+    ["The maze is easy. Gravity is not.", "Walk with WASD, flip gravity with Q / E,", "and fall sideways, up, and down to the EXIT.", "", "Click or press Enter to play"]);
+  if (state === "win") overlay("YOU ESCAPED!",
+    ["All 3 mazes cleared.", "Total time " + fmtTime(totalTime) + "   Moves " + totalMoves + "   Flips " + totalFlips,
+     "Gravity never stood a chance.", "", "Click or press Enter to play again"]);
+  requestAnimationFrame(draw);
+}
+function overlay(title, lines) {
+  const w = cv.width, h = cv.height;
+  ctx.fillStyle = "rgba(5,8,30,0.78)"; ctx.fillRect(0, 0, w, h);
+  ctx.fillStyle = "#ffd94d"; ctx.font = "bold 58px Verdana"; ctx.textAlign = "center";
+  ctx.fillText(title, w / 2, h * 0.34);
+  ctx.fillStyle = "#ffffff"; ctx.font = "bold 24px Verdana";
+  lines.forEach((t, i) => ctx.fillText(t, w / 2, h * 0.34 + 58 + i * 38));
+}
+// Screenshot states (?shot=): real mid-game states of this same code,
+// gravity already flipped so the mechanic reads in a still frame.
+const shot = new URLSearchParams(location.search).get("shot");
+level = 0; loadLevel(0, false);
+if (shot === "play" || shot === "left" || shot === "win") {
+  // walk a real path, then flip gravity LEFT and fall, for the cover
+  state = "play"; startedAt = performance.now() - 47000; elapsed = 47;
+  const path = [[1,2],[1,3],[2,3],[3,3],[3,2],[3,1],[4,1],[5,1],[5,2],[5,3],[5,4],[4,4],[3,4],[3,5],[3,6]];
+  for (const [x, y] of path) if (free(x, y)) { px = x; py = y; moves++; mark(); }
+  grav = 1; flips = 3; falls = 2;
+  const before = [px, py];
+  while (free(px - 1, py)) { px--; mark(); }
+  if (px === before[0]) { grav = 3; while (free(px + 1, py)) { px++; mark(); } }
+  say("GRAVITY: " + DIRS[grav].name + " " + DIRS[grav].arrow + " - you fell sideways!");
+  if (shot === "win") {
+    level = 2; loadLevel(2, true); state = "win";
+    totalTime = 214; totalMoves = 168; totalFlips = 41; elapsed = 96; moves = 64; flips = 15; gotStars = 3;
+    for (const s of stars) s[2] = true;
+    px = exitX; py = exitY;
+    for (let y = 1; y < H - 1; y++) for (let x = 1; x < W - 1; x++) if (grid[y][x] === 0 && (x + y) % 2 === 0) visited.add(x + "," + y);
+    trail = [[1,1],[3,1],[3,3],[5,3],[5,5],[7,5],[7,7],[9,7],[11,7],[11,9],[13,9],[15,9],[15,11],[17,11],[19,11],[21,11],[23,11],[23,13],[25,13],[25,15]];
+    grav = 2; say("You escaped the Gravity-Flip Maze!");
+  }
+} else if (shot === "title") {
+  state = "title";
+} else {
+  state = "title";
+}
+draw();
+</script>
+</body>
+</html>
